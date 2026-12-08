@@ -1,0 +1,138 @@
+---
+# Reusable CI for the repo fleet. The logic lives here; target repos run it
+# through the thin caller sync.mjs writes into their .github/workflows/ci.yml.
+#
+# Every step runs only when the target's package.json defines the
+# corresponding script, so one workflow fits repos with different script
+# sets. Setup beyond npm ci (browser installs, python envs) is injected
+# per repo through the lint-setup / test-setup inputs in the caller.
+#
+# Runs here directly on push/PR so the tooling repo's own suite (selftest)
+# is exercised too; targets get the same checks via the caller.
+
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      lint-setup:
+        description: Shell command run after install in the lint job
+        type: string
+        default: ""
+      test-setup:
+        description: Shell command run after install in the test job
+        type: string
+        default: ""
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # read-only workflow; never write the token into .git/config
+          persist-credentials: false
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: ${{ hashFiles('package-lock.json') != '' }}
+        with:
+          node-version: 22
+          cache: npm
+      # actions/setup-node v7.2.0 (no cache: setup-node fails on a missing
+      # lockfile, and freshly bootstrapped repos have none yet)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: ${{ hashFiles('package-lock.json') == '' }}
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Detect scripts
+        id: scripts
+        run: |
+          node -e '
+            const s = require("./package.json").scripts || {};
+            for (const [key, name] of Object.entries({
+              lint: "lint",
+              fmt_check: "fmt:check",
+              lint_md: "lint:md",
+              lint_json: "lint:json",
+            })) console.log(key + "=" + (s[name] ? "true" : "false"));
+          ' >> "$GITHUB_OUTPUT"
+      - if: inputs.lint-setup != ''
+        run: ${{ inputs.lint-setup }}
+      - name: Lint (npm run lint)
+        if: steps.scripts.outputs.lint == 'true'
+        run: npm run lint
+      - name: Format check (npm run fmt:check)
+        if: steps.scripts.outputs.fmt_check == 'true'
+        run: npm run fmt:check
+      - name: Lint markdown (npm run lint:md)
+        if: steps.scripts.outputs.lint_md == 'true'
+        run: npm run lint:md
+      - name: Lint json (npm run lint:json)
+        if: steps.scripts.outputs.lint_json == 'true'
+        run: npm run lint:json
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # read-only workflow; never write the token into .git/config
+          persist-credentials: false
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: ${{ hashFiles('package-lock.json') != '' }}
+        with:
+          node-version: 22
+          cache: npm
+      # actions/setup-node v7.2.0 (no cache: see the lint job)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: ${{ hashFiles('package-lock.json') == '' }}
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Detect scripts
+        id: scripts
+        run: |
+          node -e '
+            const s = require("./package.json").scripts || {};
+            const cmd = s["test:ci"]
+              ? "npm run test:ci"
+              : s.test
+                ? "npm test"
+                : s.selftest
+                  ? "npm run selftest"
+                  : "";
+            console.log("typecheck=" + (s.typecheck ? "true" : "false"));
+            console.log("test_cmd=" + cmd);
+          ' >> "$GITHUB_OUTPUT"
+      - if: inputs.test-setup != ''
+        run: ${{ inputs.test-setup }}
+      - name: Typecheck (npm run typecheck)
+        if: steps.scripts.outputs.typecheck == 'true'
+        run: npm run typecheck
+      - name: Test
+        if: steps.scripts.outputs.test_cmd != ''
+        run: ${{ steps.scripts.outputs.test_cmd }}

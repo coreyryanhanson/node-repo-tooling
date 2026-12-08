@@ -1,0 +1,44 @@
+{
+	"name": "node-repo-tooling",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Shared lint/format tooling and the sync script that distributes it across repos.",
+	"license": "AGPL-3.0-or-later",
+	"author": "Corey Ryan Hanson",
+	"engines": {
+		"node": ">=22.22.1"
+	},
+	"scripts": {
+		"selftest": "node --test",
+		"prepare": "husky",
+		"lint": "oxlint --deny-warnings",
+		"fmt": "oxfmt",
+		"fmt:check": "oxfmt --check",
+		"lint:md": "prettier --check \"**/*.md\" && markdownlint-cli2",
+		"lint:json": "prettier --check \"**/*.{json,jsonc,yml,yaml}\"",
+		"fmt:md": "prettier --write \"**/*.md\"",
+		"fmt:json": "prettier --write \"**/*.{json,jsonc,yml,yaml}\""
+	},
+	"devDependencies": {
+		"husky": "9.1.7",
+		"lint-staged": "17.7.0",
+		"markdownlint-cli2": "0.24.2",
+		"oxfmt": "0.82.0",
+		"oxlint": "1.97.0",
+		"prettier": "3.10.2"
+	},
+	"lint-staged": {
+		"*.{ts,mts,cts,js,mjs,cjs}": [
+			"oxfmt",
+			"oxlint --fix --deny-warnings"
+		],
+		"**/*.json": [
+			"prettier --write"
+		],
+		"**/*.md": [
+			"prettier --write",
+			"markdownlint-cli2 --no-globs"
+		]
+	}
+}
