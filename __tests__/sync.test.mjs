@@ -117,7 +117,11 @@ test("registry-owned entries are overwritten with the pin", () => {
 		readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
 	);
 
-	assert.deepEqual(warnings, [], "registry-owned drift is not a warning");
+	// prettier "1.0.0" → "3.10.2" crosses a semver major: the overwrite still
+	// happens, but the advisory is surfaced
+	assert.equal(warnings.length, 1);
+	assert.match(warnings[0], /devDependencies\.prettier/);
+	assert.match(warnings[0], /semver major/);
 	assert.equal(
 		manifest.devDependencies.prettier,
 		template.devDependencies.prettier,
@@ -134,14 +138,57 @@ test("a changed devDependencies pin warns that the lockfile is stale", () => {
 	const dir = fixture({
 		name: "fixture",
 		type: "module",
-		devDependencies: { prettier: "1.0.0" },
+		devDependencies: { prettier: "^3.0.0" },
 	});
 	writeFileSync(join(dir, "package-lock.json"), "{}\n");
 
 	const { warnings } = sync(dir, noop);
 	assert.equal(warnings.length, 1);
-	assert.match(warnings[0], /package-lock\.json/);
-	assert.match(warnings[0], /npm install/);
+	assert.match(warnings.join("\n"), /package-lock\.json/);
+	assert.match(warnings.join("\n"), /npm install/);
+});
+
+test("a same-major pin overwrite does not warn", () => {
+	const dir = fixture({
+		name: "fixture",
+		type: "module",
+		devDependencies: { prettier: "^3.0.0" },
+	});
+
+	const { warnings } = sync(dir, noop);
+	assert.deepEqual(warnings, [], "same-major drift stays silent");
+});
+
+test("an unparseable pin range never triggers the major advisory", () => {
+	const dir = fixture({
+		name: "fixture",
+		type: "module",
+		devDependencies: { prettier: "latest" },
+	});
+
+	const { warnings } = sync(dir, noop);
+	assert.deepEqual(
+		warnings,
+		[],
+		"no major comparison without a parseable range",
+	);
+});
+
+test("a sibling workflow note prompts cleanup instead of only informing", () => {
+	const dir = fixture();
+	mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+	writeFileSync(join(dir, ".github", "workflows", "tests.yml"), "on: push\n");
+
+	const lines = [];
+	const { warnings } = sync(dir, (line) => lines.push(line));
+	const note = lines.find((line) => line.startsWith("note:"));
+	assert.match(note, /tests\.yml/);
+	assert.match(note, /remove it/, "the note asks for the redundant workflow");
+	assert.deepEqual(warnings, [], "coexistence is informational, not drift");
+	assert.equal(
+		readFileSync(join(dir, ".github", "workflows", "tests.yml"), "utf-8"),
+		"on: push\n",
+	);
 });
 
 test("repo-owned scripts are kept with a warning", () => {
@@ -491,40 +538,106 @@ test("a bare target receives the shared CI caller", () => {
 	assert.equal(checked.changed, true, "the caller counts as drift");
 	const { warnings } = sync(dir, noop);
 	assert.deepEqual(warnings, [], "bare repo gets the caller without warnings");
+	const caller = readFileSync(
+		join(dir, ".github", "workflows", "ci.yml"),
+		"utf-8",
+	);
+	const usesLine = caller
+		.split("\n")
+		.find((line) => line.trimStart().startsWith("uses:"));
 	assert.match(
-		readFileSync(join(dir, ".github", "workflows", "ci.yml"), "utf-8"),
-		/uses: coreyryanhanson\/node-repo-tooling\/\.github\/workflows\/ci\.yml@main/,
+		/@(\S+)/.exec(usesLine)?.[1] ?? "",
+		/^[0-9a-f]{40}$/,
+		"the caller ref is a commit, not a branch or tag",
+	);
+});
+
+test("a shared caller on a stale ref has its uses line converged", () => {
+	const dir = fixture();
+	sync(dir, noop);
+	const callerPath = join(dir, ".github", "workflows", "ci.yml");
+	const shipped = readFileSync(callerPath, "utf-8");
+	const stale = shipped.replace(/@[0-9a-f]{40}/, "@main");
+	writeFileSync(callerPath, stale);
+
+	const checked = sync(dir, noop, { check: true });
+	assert.equal(checked.changed, true, "a stale ref is drift, not a warning");
+	assert.match(
+		readFileSync(callerPath, "utf-8"),
+		/@main/,
+		"check mode wrote nothing",
+	);
+	const { warnings } = sync(dir, noop);
+	assert.deepEqual(warnings, [], "sync's own caller is not repo-owned");
+	const templateRef = /@[0-9a-f]{40}/.exec(
+		readFileSync(
+			new URL("../templates/ci-caller.yml", import.meta.url),
+			"utf-8",
+		),
+	)[0];
+	assert.match(
+		readFileSync(callerPath, "utf-8"),
+		new RegExp(templateRef),
+		"the ref line was converged",
+	);
+});
+
+test("a target's own content in the caller survives a ref convergence", () => {
+	const dir = fixture();
+	sync(dir, noop);
+	const callerPath = join(dir, ".github", "workflows", "ci.yml");
+	writeFileSync(
+		callerPath,
+		readFileSync(callerPath, "utf-8").replace(/@[0-9a-f]{40}/, "@main") +
+			"      with:\n" +
+			"        test-setup: npx playwright install --with-deps chromium\n",
+	);
+
+	const { warnings } = sync(dir, noop);
+	assert.deepEqual(warnings, [], "with: setup is the target's own content");
+	const converged = readFileSync(callerPath, "utf-8");
+	assert.doesNotMatch(converged, /@main/, "the stale ref was converged");
+	assert.match(converged, /@[0-9a-f]{40}/, "the ref line was updated in place");
+	assert.match(
+		converged,
+		/test-setup: npx playwright install/,
+		"the target's with: block survived the rewrite",
 	);
 });
 
 test("a target's own CI workflow is kept with a warning, not overwritten", () => {
 	const dir = fixture();
 	mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-	writeFileSync(join(dir, ".github", "workflows", "ci.yml"), "name: Custom\n");
+	const own =
+		"name: Custom\n# the shared CI is at " +
+		"node-repo-tooling/.github/workflows/ci.yml@main\n";
+	writeFileSync(join(dir, ".github", "workflows", "ci.yml"), own);
 
 	const { warnings } = sync(dir, noop);
 	assert.equal(
 		readFileSync(join(dir, ".github", "workflows", "ci.yml"), "utf-8"),
-		"name: Custom\n",
-		"hand-written CI is never overwritten",
+		own,
+		"hand-written CI is never overwritten, even when it mentions the shared one",
 	);
 	assert.match(warnings.join("\n"), /own workflow/);
 });
 
-test("coexisting workflow files are reported alongside the caller", () => {
+test("the sibling-workflow note stays accurate when the target kept its own ci.yml", () => {
 	const dir = fixture();
 	mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+	writeFileSync(join(dir, ".github", "workflows", "ci.yml"), "name: Custom\n");
 	writeFileSync(
 		join(dir, ".github", "workflows", "tests.yml"),
 		"name: Tests\n",
 	);
 
 	const lines = [];
-	const { warnings } = sync(dir, (line) => lines.push(line));
-	assert.match(lines.join("\n"), /note: .*tests\.yml/);
-	assert.deepEqual(warnings, [], "coexistence is informational, not drift");
-	assert.equal(
-		readFileSync(join(dir, ".github", "workflows", "tests.yml"), "utf-8"),
-		"name: Tests\n",
+	sync(dir, (line) => lines.push(line));
+	const note = lines.find((line) => line.startsWith("note:"));
+	assert.match(note, /alongside \.github\/workflows\/ci\.yml/);
+	assert.doesNotMatch(
+		note,
+		/shared CI caller/,
+		"no shared caller exists in the kept-own-workflow branch",
 	);
 });

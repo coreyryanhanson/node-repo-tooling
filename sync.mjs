@@ -71,6 +71,21 @@ export const CALLER_TEMPLATE = join("templates", "ci-caller.yml");
 const CALLER_TARGET = join(".github", "workflows", "ci.yml");
 
 /**
+ * A target `ci.yml` whose `uses:` names this repo's reusable workflow is sync's to
+ * keep current, not hand-written CI to preserve.
+ */
+const CALLER_MARK =
+	"coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@";
+
+/** True when a `uses:` line calls the shared workflow (comments never count). */
+function callsSharedWorkflow(source) {
+	return source.split("\n").some((line) => {
+		const code = line.trimStart().replace(/^-\s+/, "");
+		return code.startsWith("uses:") && code.includes(CALLER_MARK);
+	});
+}
+
+/**
  * First indentation run before a JSON string key, e.g. one tab; "" for
  * minified JSON, which JSON.stringify reproduces byte-identically.
  */
@@ -98,12 +113,20 @@ function isObject(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The leading major of a version or range ("^4.0.0" → 4), or null. */
+function majorOf(range) {
+	const match = /^\D*?(\d+)/.exec(range);
+	return match === null ? null : Number(match[1]);
+}
+
 /**
  * Sync tooling into `target` (a repo directory). Returns
  * `{ changed, warnings }`: `changed` is true when anything was (or, in
  * check mode, would be) written; `warnings` holds repo-owned entries that
- * were kept despite differing from the registry. `log` receives one line
- * per action. Throws before any write when the target is unusable.
+ * were kept despite differing from the registry, plus advisory notes on
+ * risky registry-owned overwrites (a pin that jumps a semver major).
+ * `log` receives one line per action. Throws before any write when the
+ * target is unusable.
  */
 export function sync(target, log = () => {}, { check = false } = {}) {
 	// validation first — a refused target must be left completely untouched
@@ -200,17 +223,34 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 		}
 	}
 
-	// the CI caller is written when absent; a target's own workflow is kept
-	// with a warning — hand-written CI is never overwritten
+	// the CI caller is written when absent; when the target's file calls the
+	// shared workflow, sync owns only its `uses:` ref line — the ref is the
+	// only part that changes between template releases, and the rest of the
+	// file (the `with:` setup inputs) belongs to the target. A target's own
+	// workflow is kept with a warning: hand-written CI is never overwritten.
 	const callerSource = readFileSync(join(HERE, CALLER_TEMPLATE), "utf-8");
 	const callerPath = join(target, CALLER_TARGET);
-	if (!existsSync(callerPath)) {
+	const existingCaller = existsSync(callerPath)
+		? readFileSync(callerPath, "utf-8")
+		: null;
+	if (existingCaller === null) {
 		actions.push(`add ${CALLER_TARGET} (shared CI caller)`);
 		if (!check) {
 			mkdirSync(dirname(callerPath), { recursive: true });
 			writeFileSync(callerPath, callerSource);
 		}
-	} else if (readFileSync(callerPath, "utf-8") !== callerSource) {
+	} else if (callsSharedWorkflow(existingCaller)) {
+		const usesLine = existingCaller.split("\n").find(callsSharedWorkflow);
+		const templateLine = callerSource.split("\n").find(callsSharedWorkflow);
+		if (usesLine !== templateLine) {
+			actions.push(`update ${CALLER_TARGET} (shared CI caller ref)`);
+			if (!check)
+				writeFileSync(
+					callerPath,
+					existingCaller.replace(usesLine, templateLine),
+				);
+		}
+	} else {
 		warnings.push(
 			`${CALLER_TARGET}: repo has its own workflow, kept — ` +
 				`delete it to adopt the shared CI caller`,
@@ -227,7 +267,8 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 		if (others.length > 0) {
 			log(
 				`note: .github/workflows also has ${others.join(", ")} — ` +
-					`they run alongside the shared CI caller`,
+					`they run alongside .github/workflows/ci.yml; if one ` +
+					`only duplicates its lint/test jobs, remove it`,
 			);
 		}
 	}
@@ -252,7 +293,17 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 				} else {
 					manifest[key][name] = value;
 					manifestChanged = true;
-					if (key === "devDependencies") lockStale = true;
+					if (key === "devDependencies") {
+						lockStale = true;
+						const from = majorOf(current);
+						if (from !== null && from !== majorOf(value)) {
+							warnings.push(
+								`${key}.${name}: ${JSON.stringify(current)} → ` +
+									`${JSON.stringify(value)} crosses a semver major — ` +
+									`run the target's tests under the new pin before adopting`,
+							);
+						}
+					}
 					actions.push(`update ${key}.${name} = ${JSON.stringify(value)}`);
 				}
 			}

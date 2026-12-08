@@ -4,7 +4,7 @@
 #
 #   jobs:
 #     ci:
-#       uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@main
+#       uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@<sha>
 #       with:
 #         lint-setup: ""
 #         test-setup: npx playwright install --with-deps chromium
@@ -23,4 +23,6 @@ permissions:
 
 jobs:
   ci:
-    uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@main
+    # v0.1.0 — the ref is a commit, not a branch: a push here runs no unreviewed
+    # workflow in a calling repo. Bump it with a release, then sync the fleet.
+    uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@34ea5b72f5a4acfc22793f6f6b5f668bdffb2666 # yamllint disable-line rule:line-length

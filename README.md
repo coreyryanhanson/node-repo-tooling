@@ -208,7 +208,8 @@ sync never touches `package-lock.json`. Upgrade and rollback are the same
 command with a different tag. Never pin a branch or `main`: a floating
 dependency executes whatever is pushed, and a semver range would resolve fresh
 on each install, so two repos printing the same range can sit on different
-commits. Exact tags only.
+commits. Exact tags only — the distributed CI caller holds itself to the same
+rule by pinning a commit SHA.
 
 The manifest carries no `prepare` script: npm runs `prepare` when installing git
 dependencies, so a `prepare` here would execute inside npm's cached clone on
@@ -287,7 +288,12 @@ the standing mechanism for consumer repos is the git devDependency above.
    An established repo is expected to be reformatted by the shared configs on
    first adoption; until that commit lands, its CI lint steps fail on style
    divergence alone.
-4. Commit the result.
+4. Run the lint scripts once:
+   `npm run lint && npm run lint:md && npm run lint:json`. Formatting fixes
+   style only — content-level findings (broken fences, inline HTML, table column
+   mismatches) survive every fmt pass and fail lint-staged at the first commit
+   instead. Fixing them here keeps that commit from being reverted.
+5. Commit the result.
 
 The toolchain needs Node ≥ 22.22.1 (declared in `engines` here; targets keep
 their own engine settings).
@@ -296,9 +302,10 @@ The target must be an existing npm repo inside a git checkout; anything else is
 refused before a single file is written. To audit the fleet without writing, use
 `--check`: it reports what would change and exits 3 when anything would, 0 when
 in sync, and 1 on a refusal — drift and error are distinguishable without
-grepping output. Warnings — repo-owned entries kept as designed, or a hint to
-run `npm install` when a pin change leaves `package-lock.json` stale — are
-informational and never fail the check, so an audit greps for them separately.
+grepping output. Warnings — repo-owned entries kept as designed, a pin overwrite
+that crosses a semver major, or a hint to run `npm install` when a pin change
+leaves `package-lock.json` stale — are informational and never fail the check,
+so an audit greps for them separately.
 
 ```sh
 node /path/to/node-repo-tooling/sync.mjs --check /path/to/target
@@ -321,7 +328,10 @@ done < repos.txt
      are added with the pinned values, entries the target already has are
      **overwritten with the pin** (logged as `update ... = ...`), and entries
      only the target has are left untouched. Bumping a pin here and re-running
-     sync converges every repo.
+     sync converges every repo. An overwrite that crosses a semver major
+     relative to the target's existing range also emits a `warning:` — the
+     overwrite still happens (the fleet runs one runner version by design), but
+     the behavioral risk is visible in the audit instead of silent.
    - `scripts` are **repo-owned**: missing ones are added; existing ones are
      kept, with a `warning:` line describing the difference. One exception: a
      `prepare` script that doesn't mention husky gains `&& husky`, so the copied
@@ -336,10 +346,17 @@ done < repos.txt
    append-only, because ignore lists are genuinely per-repo: a target's own
    entries (build output, coverage, vendored code) survive every sync.
 6. **Distributes the shared CI caller** to the target's
-   `.github/workflows/ci.yml` when it has none. A target's own workflow is
-   **kept with a warning** — hand-written CI is never overwritten — and other
-   workflow files in the target are reported as a `note:` — information, not
-   drift — since they run alongside the caller.
+   `.github/workflows/ci.yml` when it has none, and **keeps the ref current**
+   when a `uses:` line in the file calls this repo's reusable workflow: the
+   caller pins a commit, so a stale ref is drift and that line is rewritten to
+   the template's current ref. Sync owns the `uses:` line and nothing else — the
+   rest of the file is the target's, including the `with:` inputs where
+   repo-specific setup lives. Any other workflow is **kept with a warning** —
+   hand-written CI is never overwritten — and other workflow files in the target
+   are reported as a `note:` — information, not drift — since they run alongside
+   `.github/workflows/ci.yml`; the note asks the target's owner to remove a
+   workflow that only duplicates its lint/test jobs, because hand-written CI is
+   never deleted by sync either.
 
 The run is idempotent: a second run on an in-sync target changes nothing and
 exits 0. The tooling repo's own `selftest` script is not given to targets. Tool
@@ -352,9 +369,12 @@ itself never pulls it.
 
 The CI logic lives only in this repo, as a reusable workflow
 (`.github/workflows/ci.yml`); synced repos hold just the thin caller from
-`templates/ci-caller.yml`. Fixing a workflow bug or bumping a pinned action
-version here is enough — every calling repo picks it up on its next run, with no
-re-sync.
+`templates/ci-caller.yml`. The caller's ref is a **commit SHA**, not `main`: a
+workflow referenced by branch would let any push here run unreviewed code inside
+every calling repo's CI. Pinning it means a fleet-wide workflow fix ships when a
+release is cut and sync runs again — the audit loop already reports it, since
+`sync --check` exits 3 on a caller whose `uses:` ref differs from the
+template's.
 
 - **Jobs:** `Lint` (lint, format, markdown, json — fast-fail) and `Test`
   (typecheck, tests). Each step runs only when the target's `package.json`
@@ -368,10 +388,23 @@ re-sync.
   ```yaml
   jobs:
     ci:
-      uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@main
+      uses: coreyryanhanson/node-repo-tooling/.github/workflows/ci.yml@<sha>
       with:
         test-setup: npx playwright install --with-deps chromium
   ```
+
+- **Bumping the pin:** it is manual on purpose. Cut the release, then in
+  `templates/ci-caller.yml` replace the SHA and its `# v<version>` comment with
+  the new tag's commit (`git rev-parse v<version>`), commit, and run sync across
+  the fleet. The bump lands after the tag, so the caller always references the
+  previous release's commit — a one-release lag, by design. Everything else in
+  the fleet propagates from tags without that bump. Automating it would mean the
+  release script writing a fleet-wide workflow ref, where a bad bump is felt in
+  every repo at once; keeping it a reviewed edit means a target can also choose
+  when to take it.
+- **Why not a tag:** a tag is a mutable ref, so `@v<x.y.z>` is still an unpinned
+  `uses` as far as zizmor's default policy goes — the same reason every action
+  in this repo's workflow is SHA-pinned with its version in a comment.
 
 - **Manual runs:** the caller declares `workflow_dispatch`, so every synced repo
   gets a Run workflow button in its Actions tab.

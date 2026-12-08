@@ -7,10 +7,13 @@
 ### Added
 
 - `sync.mjs` — installs the shared configs, pinned `devDependencies`, husky hook
-  and `lint-staged` setup into a target repo. Idempotent, validate-before-write.
-- `sync --check` — reports drift without writing. Exit `0` in sync, `3` drift,
-  `1` error, `2` usage.
-- Shared CI as a reusable workflow plus a thin per-repo caller.
+  and `lint-staged` setup into a target repo, and keeps a shared-CI caller
+  current by rewriting only its `uses:` ref. Idempotent and
+  validate-before-write; a `devDependencies` overwrite that crosses a semver
+  major warns. `sync --check` reports drift without writing: exit `0` in sync,
+  `3` drift, `1` error, `2` usage.
+- Shared CI as a reusable workflow plus a thin per-repo caller whose ref is a
+  commit SHA.
 - `release.mjs` — bumps, promotes `## [Unreleased]`, packs the verified bytes
   and publishes; `--stage` holds the tarball in npm staging for approval by
   hand, `--dry-run` rehearses the whole flow without writing to the registry. It
