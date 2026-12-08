@@ -4,48 +4,15 @@
  *
  * Usage: node sync.mjs [--check] [target]
  *
- *   node /root/node-repo-tooling/sync.mjs             # target = cwd
- *   node /root/node-repo-tooling/sync.mjs /root/tbox  # explicit target
- *   node /root/node-repo-tooling/sync.mjs --check .   # report, write nothing
+ *   node sync.mjs             # target = cwd
+ *   node sync.mjs /some/repo  # explicit target
+ *   node sync.mjs --check .   # report, write nothing
  *
- * What it does:
- *
- * 1. Copies the tool configs listed in COPIED_FILES whose contents differ —
- *    this repo is the single source of truth for those files; per-repo
- *    overrides are exactly what sync exists to eliminate.
- * 2. Copies .husky/pre-commit (creating .husky/ if needed) and makes it
- *    executable.
- * 3. Merges the PACKAGE_KEYS sections of this repo's package.json into the
- *    target's. devDependencies and lint-staged are registry-owned: missing
- *    entries are added, existing entries are overwritten with the pinned
- *    value, and entries only the target has are left alone — bumping a pin
- *    here and re-running sync converges every repo. scripts are repo-owned:
- *    missing ones are added, existing ones are kept with a warning, except
- *    that a prepare script without husky gains `&& husky` so the copied
- *    hook actually installs on the target's next npm install.
- * 4. Merges .pi-lens.json: the format switch is registry-owned (pi-lens
- *    auto-format must never fight the oxfmt chain sync installs), while
- *    everything else in the target's file — rules, ignore — is repo-owned
- *    and left alone.
- * 5. Makes sure the target's .gitignore and .prettierignore carry the lines
- *    in APPENDED_FILES; appends missing lines, creating the files if absent.
- *    Unlike the copied configs these two stay repo-owned — ignore lists are
- *    genuinely per-repo — so sync only ever adds the required lines.
- * 6. Writes the shared CI caller to .github/workflows/ci.yml when the target
- *    has none. A target's own workflow is kept with a warning — hand-written
- *    CI is never overwritten — and other workflow files are reported since
- *    they run alongside the caller. The CI logic itself lives in this repo's
- *    .github/workflows/ci.yml, so fixes and pin bumps reach every calling
- *    repo on its next run without a re-sync.
- *
- * The target must be an existing npm repo inside a git checkout. Every
- * check runs before anything is written, so a refused target is untouched.
- * The run is idempotent: a second run on an in-sync target changes nothing
- * and exits 0. Tooling-only scripts (SCRIPT_SKIP) are not given to targets.
- * The devDependency versions pinned here are the version registry: bump
- * them here, then re-run sync in every repo. With --check the same
- * computation runs, nothing is written, and the CLI exits 1 when anything
- * would be written (warnings alone do not fail the check).
+ * The six steps and the registry-owned vs repo-owned ownership rules are
+ * specified in README.md ("What sync does"); the --check contract (exits 3
+ * when anything would be written; warnings alone never fail the check) in
+ * "Usage". Every check runs before anything is written, so a refused target
+ * is untouched, and the run is idempotent.
  */
 
 import {
@@ -65,7 +32,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** Always converged onto this repo's copy; source of truth is this repo. */
-const COPIED_FILES = [
+export const COPIED_FILES = [
 	".prettierrc.json",
 	".oxlintrc.json",
 	".oxfmtrc.json",
@@ -73,10 +40,10 @@ const COPIED_FILES = [
 ];
 
 /** The shared hook, same relative path in this repo and in targets. */
-const HOOK = join(".husky", "pre-commit");
+export const HOOK = join(".husky", "pre-commit");
 
 /** Registry-owned pi-lens settings, merged into the target's file. */
-const PILENS_FILE = ".pi-lens.json";
+export const PILENS_FILE = ".pi-lens.json";
 
 /** Sections of this repo's package.json merged into the target's. */
 const PACKAGE_KEYS = ["scripts", "devDependencies", "lint-staged"];
@@ -100,7 +67,7 @@ const APPENDED_FILES = {
 };
 
 /** CI caller template written to targets; the workflow logic stays in this repo. */
-const CALLER_TEMPLATE = join("templates", "ci-caller.yml");
+export const CALLER_TEMPLATE = join("templates", "ci-caller.yml");
 const CALLER_TARGET = join(".github", "workflows", "ci.yml");
 
 /**
@@ -198,14 +165,17 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 		}
 		pilensIndent = detectIndent(pilensRaw);
 	}
-	const pilensTemplatePath = join(HERE, PILENS_FILE);
-	const pilensTemplate = existsSync(pilensTemplatePath)
-		? JSON.parse(readFileSync(pilensTemplatePath, "utf-8"))
-		: null;
+	// the template always exists in the checkout, so only an install omission
+	// can make this read fail — that must be a loud error, not a silent no-op
+	// merge on an installed copy whose pack list dropped the file
+	const pilensTemplate = JSON.parse(
+		readFileSync(join(HERE, PILENS_FILE), "utf-8"),
+	);
 
 	const actions = [];
 	const warnings = [];
 	let manifestChanged = false;
+	let lockStale = false;
 
 	for (const file of COPIED_FILES) {
 		const source = readFileSync(join(HERE, file));
@@ -252,9 +222,11 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 			(name) =>
 				(name.endsWith(".yml") || name.endsWith(".yaml")) && name !== "ci.yml",
 		);
+		// informational, not drift: nothing the target does clears it, so it
+		// must not pollute the warnings channel the audit loop acts on
 		if (others.length > 0) {
-			warnings.push(
-				`.github/workflows also has ${others.join(", ")} — ` +
+			log(
+				`note: .github/workflows also has ${others.join(", ")} — ` +
 					`they run alongside the shared CI caller`,
 			);
 		}
@@ -269,63 +241,78 @@ export function sync(target, log = () => {}, { check = false } = {}) {
 			if (!(name in manifest[key])) {
 				manifest[key][name] = value;
 				manifestChanged = true;
+				if (key === "devDependencies") lockStale = true;
 				actions.push(`add ${key}.${name} = ${JSON.stringify(value)}`);
 			} else if (JSON.stringify(current) !== JSON.stringify(value)) {
 				if (REPO_OWNED_KEYS.has(key)) {
-					if (name === "prepare" && typeof current === "string") {
-						// the only requirement on prepare is that it installs husky,
-						// so the copied hook becomes active on the next npm install;
-						// a prepare that already does is in sync, whatever else it runs
-						if (!current.includes("husky")) {
-							const updated = `${current} && husky`;
-							manifest[key][name] = updated;
-							manifestChanged = true;
-							actions.push(
-								`update scripts.prepare = ${JSON.stringify(updated)}`,
-							);
-						}
-					} else {
-						warnings.push(
-							`${key}.${name}: repo has ${JSON.stringify(current)}, ` +
-								`tooling ships ${JSON.stringify(value)} — repo script kept`,
-						);
-					}
+					warnings.push(
+						`${key}.${name}: repo has ${JSON.stringify(current)}, ` +
+							`tooling ships ${JSON.stringify(value)} — repo script kept`,
+					);
 				} else {
 					manifest[key][name] = value;
 					manifestChanged = true;
+					if (key === "devDependencies") lockStale = true;
 					actions.push(`update ${key}.${name} = ${JSON.stringify(value)}`);
 				}
 			}
 		}
 	}
 
+	// sync rewrites pins but never the lockfile; without this hint an audit
+	// reports "in sync" while the target's next `npm ci` fails
+	if (lockStale && existsSync(join(target, "package-lock.json"))) {
+		warnings.push(
+			"package-lock.json: devDependencies pins changed — " +
+				"run npm install to refresh it",
+		);
+	}
+
+	// The copied hook must activate on the target's next npm install, so the
+	// target's prepare must install husky — enforced here rather than via the
+	// template, so it holds whatever the tooling manifest itself carries.
+	const prepare = manifest.scripts.prepare;
+	if (prepare === undefined) {
+		manifest.scripts.prepare = "husky";
+		manifestChanged = true;
+		actions.push(`add scripts.prepare = "husky"`);
+	} else if (typeof prepare === "string" && !prepare.includes("husky")) {
+		const updated = `${prepare} && husky`;
+		manifest.scripts.prepare = updated;
+		manifestChanged = true;
+		actions.push(`update scripts.prepare = ${JSON.stringify(updated)}`);
+	} else if (typeof prepare !== "string") {
+		warnings.push(
+			`scripts.prepare: repo has ${JSON.stringify(prepare)} — ` +
+				`not a string, kept`,
+		);
+	}
+
 	let pilensChanged = false;
-	if (pilensTemplate !== null) {
-		if (pilens === null) {
-			pilens = structuredClone(pilensTemplate);
-			pilensChanged = true;
-			actions.push(`add ${PILENS_FILE}`);
-		} else {
-			for (const [key, wanted] of Object.entries(pilensTemplate)) {
-				if (!isObject(wanted)) {
-					if (JSON.stringify(pilens[key]) !== JSON.stringify(wanted)) {
-						pilens[key] = wanted;
-						pilensChanged = true;
-						actions.push(
-							`update ${PILENS_FILE} ${key} = ${JSON.stringify(wanted)}`,
-						);
-					}
-					continue;
+	if (pilens === null) {
+		pilens = structuredClone(pilensTemplate);
+		pilensChanged = true;
+		actions.push(`add ${PILENS_FILE}`);
+	} else {
+		for (const [key, wanted] of Object.entries(pilensTemplate)) {
+			if (!isObject(wanted)) {
+				if (JSON.stringify(pilens[key]) !== JSON.stringify(wanted)) {
+					pilens[key] = wanted;
+					pilensChanged = true;
+					actions.push(
+						`update ${PILENS_FILE} ${key} = ${JSON.stringify(wanted)}`,
+					);
 				}
-				if (!isObject(pilens[key])) pilens[key] = {};
-				for (const [name, value] of Object.entries(wanted)) {
-					if (JSON.stringify(pilens[key][name]) !== JSON.stringify(value)) {
-						pilens[key][name] = value;
-						pilensChanged = true;
-						actions.push(
-							`update ${PILENS_FILE} ${key}.${name} = ${JSON.stringify(value)}`,
-						);
-					}
+				continue;
+			}
+			if (!isObject(pilens[key])) pilens[key] = {};
+			for (const [name, value] of Object.entries(wanted)) {
+				if (JSON.stringify(pilens[key][name]) !== JSON.stringify(value)) {
+					pilens[key][name] = value;
+					pilensChanged = true;
+					actions.push(
+						`update ${PILENS_FILE} ${key}.${name} = ${JSON.stringify(value)}`,
+					);
 				}
 			}
 		}
@@ -394,7 +381,8 @@ if (invokedDirectly) {
 	try {
 		const result = sync(target, (line) => console.log(line), { check });
 		if (check && result.changed) {
-			process.exit(1);
+			// 3 = drift, distinct from 1 = error, so audits can trust the code
+			process.exit(3);
 		}
 	} catch (err) {
 		console.error(err.message);

@@ -25,6 +25,10 @@ on:
         default: ""
   push:
     branches: [main]
+    # v* tags are this repo's releases: consumers pin them as git
+    # dependencies (github:coreyryanhanson/node-repo-tooling#v<x.y.z>), so a
+    # pushed tag is load-bearing and gets checked against the manifest version
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch: {}
@@ -37,6 +41,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # a mistagged or hand-made tag must fail loudly before any consumer pins it
+  tag:
+    name: Tag matches manifest version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "tag $GITHUB_REF_NAME does not match" \
+              "the manifest version $expected" >&2
+            exit 1
+          fi
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

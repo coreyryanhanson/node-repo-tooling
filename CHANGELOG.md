@@ -2,13 +2,20 @@
 
 ## [Unreleased]
 
-Initial release.
+### Added
 
-- `sync.mjs`: distributes shared tool configs, pinned `devDependencies`, the
-  husky hook and the `lint-staged` setup into a target repo, idempotently, with
-  validate-before-write and a `--check` audit mode.
-- Shared CI as a reusable workflow (`.github/workflows/ci.yml`): `Lint` and
-  `Test` jobs that run only the scripts a repo defines; target repos receive a
-  thin caller, so workflow fixes propagate without a re-sync.
-- `.pi-lens.json` merged into each target so pi-lens's auto-format never fights
-  the oxfmt chain.
+- `sync.mjs` — installs the shared configs, pinned `devDependencies`, husky hook
+  and `lint-staged` setup into a target repo. Idempotent, validate-before-write.
+- `sync --check` — reports drift without writing. Exit `0` in sync, `3` drift,
+  `1` error, `2` usage.
+- Shared CI as a reusable workflow plus a thin per-repo caller.
+- `release.mjs` — bumps, promotes `## [Unreleased]`, packs the verified bytes
+  and publishes; `--stage` holds the tarball in npm staging for approval by
+  hand, `--dry-run` rehearses the whole flow without writing to the registry. It
+  refuses rather than repairs, so a bump with nothing to say, a `file:`
+  dependency, a pin mismatch, an unnormalized changelog, content outside an
+  approved `###` section or a version already published all stop the run.
+- `normalize-changelog.mjs` — canonical section order and spacing, idempotent
+  and fail-closed.
+- `bin.mjs` — `node-repo-tooling sync | release | normalize-changelog`.
+- Fleet-pinned `vitest`, so one runner version governs every repo.

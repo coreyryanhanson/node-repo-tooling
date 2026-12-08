@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
+	rmSync,
 	statSync,
 	symlinkSync,
 	writeFileSync,
@@ -13,10 +14,16 @@ import {
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "vitest";
 import { sync } from "../sync.mjs";
 
 const noop = () => {};
+
+const tempDirs = [];
+afterEach(() => {
+	for (const dir of tempDirs.splice(0))
+		rmSync(dir, { recursive: true, force: true });
+});
 
 function fixture(
 	manifest = {
@@ -27,6 +34,7 @@ function fixture(
 	},
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "repo-tooling-"));
+	tempDirs.push(dir);
 	writeFileSync(
 		join(dir, "package.json"),
 		`${JSON.stringify(manifest, null, "\t")}\n`,
@@ -69,6 +77,11 @@ test("adds tooling to a bare repo without touching existing entries", () => {
 
 	assert.equal(manifest.scripts.test, "npm test", "existing script untouched");
 	assert.equal(manifest.scripts.lint, template.scripts.lint);
+	assert.equal(
+		manifest.scripts.prepare,
+		"husky",
+		"prepare is enforced directly, not via the template",
+	);
 	assert.equal(
 		manifest.scripts.selftest,
 		undefined,
@@ -115,6 +128,20 @@ test("registry-owned entries are overwritten with the pin", () => {
 		template["lint-staged"],
 		"divergent lint-staged overwritten with the pin",
 	);
+});
+
+test("a changed devDependencies pin warns that the lockfile is stale", () => {
+	const dir = fixture({
+		name: "fixture",
+		type: "module",
+		devDependencies: { prettier: "1.0.0" },
+	});
+	writeFileSync(join(dir, "package-lock.json"), "{}\n");
+
+	const { warnings } = sync(dir, noop);
+	assert.equal(warnings.length, 1);
+	assert.match(warnings[0], /package-lock\.json/);
+	assert.match(warnings[0], /npm install/);
 });
 
 test("repo-owned scripts are kept with a warning", () => {
@@ -229,12 +256,14 @@ test("missing .gitignore is created; existing one only gains missing lines", () 
 
 test("a non-repo target is refused before anything is copied", () => {
 	const dir = mkdtempSync(join(tmpdir(), "repo-tooling-"));
+	tempDirs.push(dir);
 	assert.throws(() => sync(dir, noop), /no package\.json/);
 	assert.equal(readdirSync(dir).length, 0, "target untouched");
 });
 
 test("a non-git target is refused before anything is copied", () => {
 	const dir = mkdtempSync(join(tmpdir(), "repo-tooling-"));
+	tempDirs.push(dir);
 	writeFileSync(
 		join(dir, "package.json"),
 		JSON.stringify({ name: "fixture" }, null, "\t"),
@@ -245,6 +274,7 @@ test("a non-git target is refused before anything is copied", () => {
 
 test("invalid package.json is refused before anything is written", () => {
 	const dir = mkdtempSync(join(tmpdir(), "repo-tooling-"));
+	tempDirs.push(dir);
 	mkdirSync(join(dir, ".git"));
 	writeFileSync(join(dir, "package.json"), '{"name": "fixture",}');
 	assert.throws(() => sync(dir, noop), /not valid JSON/);
@@ -334,16 +364,8 @@ test("--check reports drift and writes nothing", () => {
 	const inSync = sync(dir, noop, { check: true });
 	assert.equal(inSync.changed, false, "synced repo is in sync");
 	assert.deepEqual(snapshot(dir), after, "check still wrote nothing");
-
-	const warned = fixture({
-		name: "fixture",
-		type: "module",
-		scripts: { lint: "custom-lint" },
-	});
-	sync(warned, noop);
-	const warningResult = sync(warned, noop, { check: true });
-	assert.equal(warningResult.changed, false);
-	assert.equal(warningResult.warnings.length, 1, "warning surfaces in check");
+	// The warned-does-not-fail-check contract is pinned at CLI level (exit
+	// codes) in "the CLI exits 3 from --check on drift and 0 when in sync".
 });
 
 test("explicit executable bit survives re-sync of the hook", () => {
@@ -357,11 +379,12 @@ test("explicit executable bit survives re-sync of the hook", () => {
 test("sync.mjs invoked through a symlink still runs", () => {
 	const dir = fixture();
 	const linkDir = mkdtempSync(join(tmpdir(), "repo-tooling-"));
+	tempDirs.push(linkDir);
 	const link = join(linkDir, "sync.mjs");
 	symlinkSync(new URL("../sync.mjs", import.meta.url).pathname, link);
 
 	const run = spawnSync(process.execPath, [link, "--check", dir]);
-	assert.equal(run.status, 1, "drift is detected through the symlink");
+	assert.equal(run.status, 3, "drift is detected through the symlink");
 	assert.match(String(run.stdout), /would copy/, "sync actually ran");
 });
 
@@ -432,11 +455,11 @@ test("unknown options are rejected instead of ignored", () => {
 	assert.deepEqual(snapshot(dir), before, "nothing was written");
 });
 
-test("the CLI exits 1 from --check on drift and 0 when in sync", () => {
+test("the CLI exits 3 from --check on drift and 0 when in sync", () => {
 	const entry = new URL("../sync.mjs", import.meta.url).pathname;
 
 	const drifted = spawnSync(process.execPath, [entry, "--check", fixture()]);
-	assert.equal(drifted.status, 1, "unsynced target: exit 1");
+	assert.equal(drifted.status, 3, "unsynced target: exit 3 (drift, not error)");
 
 	const dir = fixture();
 	sync(dir, noop);
@@ -464,6 +487,8 @@ test("the CLI exits 1 from --check on drift and 0 when in sync", () => {
 
 test("a bare target receives the shared CI caller", () => {
 	const dir = fixture();
+	const checked = sync(dir, noop, { check: true });
+	assert.equal(checked.changed, true, "the caller counts as drift");
 	const { warnings } = sync(dir, noop);
 	assert.deepEqual(warnings, [], "bare repo gets the caller without warnings");
 	assert.match(
@@ -494,18 +519,12 @@ test("coexisting workflow files are reported alongside the caller", () => {
 		"name: Tests\n",
 	);
 
-	const { warnings } = sync(dir, noop);
-	assert.match(warnings.join("\n"), /tests\.yml/);
+	const lines = [];
+	const { warnings } = sync(dir, (line) => lines.push(line));
+	assert.match(lines.join("\n"), /note: .*tests\.yml/);
+	assert.deepEqual(warnings, [], "coexistence is informational, not drift");
 	assert.equal(
 		readFileSync(join(dir, ".github", "workflows", "tests.yml"), "utf-8"),
 		"name: Tests\n",
 	);
-});
-
-test("--check does not write the CI caller", () => {
-	const dir = fixture();
-	const before = snapshot(dir);
-	const drifted = sync(dir, noop, { check: true });
-	assert.equal(drifted.changed, true, "the caller counts as drift");
-	assert.deepEqual(snapshot(dir), before, "check wrote nothing");
 });

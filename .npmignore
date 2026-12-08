@@ -1,0 +1,4 @@
+# Pack rules are pinned here so edits to .gitignore — a repo concern sync
+# appends lines to, never ships — can never change what the tarball carries.
+# The contents themselves are the files list in package.json; .gitignore and
+# .prettierignore ship to no one.
