@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `release.mjs` treats a bare directory entry in `files[]` (e.g. `src`) as a
+  directory during the tarball assertion, matching npm, instead of refusing it
+  as a missing file.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

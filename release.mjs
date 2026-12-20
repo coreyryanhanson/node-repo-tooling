@@ -115,17 +115,17 @@ export function compareVersions(a, b) {
  * `package/` prefix, which is stripped before matching. `!`-prefixed
  * negations are skipped (npm applies them best-effort; the exclusions they
  * stand for are asserted positively via findForbiddenMembers instead).
- * A trailing-`/` entry needs at least one member with that prefix; every
- * other entry must appear verbatim.
+ * A directory entry (with or without a trailing `/`) needs at least one
+ * member under it; a file entry must appear verbatim.
  */
 export function missingFilesEntries(members, files) {
 	const stripped = members.map((m) => m.replace(/^package\//, ""));
 	const missing = [];
 	for (const entry of files) {
 		if (entry.startsWith("!")) continue;
-		const covered = entry.endsWith("/")
-			? stripped.some((m) => m.startsWith(entry))
-			: stripped.includes(entry);
+		const dir = entry.endsWith("/") ? entry : `${entry}/`;
+		const covered =
+			stripped.includes(entry) || stripped.some((m) => m.startsWith(dir));
 		if (!covered) missing.push(entry);
 	}
 	return missing;

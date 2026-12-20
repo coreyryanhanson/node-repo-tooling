@@ -58,6 +58,19 @@ describe("missingFilesEntries", () => {
 			missingFilesEntries(["package/bin.mjs.bak"], files).includes("bin.mjs"),
 		);
 	});
+
+	it("treats a bare files[] entry with members under it as a directory", () => {
+		assert.deepEqual(
+			missingFilesEntries(
+				["package/src/index.ts", "package/package.json"],
+				["src", "package.json"],
+			),
+			[],
+		);
+		assert.deepEqual(missingFilesEntries(["package/src.bak/x"], ["src"]), [
+			"src",
+		]);
+	});
 });
 
 describe("findForbiddenMembers", () => {
