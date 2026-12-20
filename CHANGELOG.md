@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-20
+
 ### Fixed
 
 - `release.mjs` treats a bare directory entry in `files[]` (e.g. `src`) as a
